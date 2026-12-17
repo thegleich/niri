@@ -435,6 +435,8 @@ prefer-no-csd
 
 Controls the appearance of the tab indicator that appears next to columns in tabbed display mode.
 
+In this fork, add `show-titles-on-switch` inside `tab-indicator` to show window titles briefly when you switch tabs with the focus actions. The list overlays the visible part of the column and uses the indicator colors. Choose dark colors for contrast with the white text. The overlay reserves no extra layout space and ignores clicks, which go to the window underneath. Rows too small for text still show the indicator color.
+
 Set `off` to hide the tab indicator.
 
 Set `hide-when-single-tab` to hide the indicator for tabbed columns that only have a single window.

@@ -974,6 +974,16 @@ impl LayoutElement for Mapped {
         }
     }
 
+    fn tab_title(&self) -> Option<String> {
+        with_toplevel_role(self.toplevel(), |role| {
+            role.title
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .or(role.app_id.as_ref())
+                .cloned()
+        })
+    }
+
     fn is_urgent(&self) -> bool {
         self.is_urgent
     }

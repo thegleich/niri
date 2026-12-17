@@ -1363,6 +1363,7 @@ mod tests {
                 },
                 tab_indicator: TabIndicator {
                     off: false,
+                    show_titles_on_switch: false,
                     hide_when_single_tab: false,
                     place_within_column: false,
                     gap: 5.0,

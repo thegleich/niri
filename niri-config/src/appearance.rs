@@ -458,6 +458,7 @@ impl MergeWith<WorkspaceShadowPart> for WorkspaceShadow {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabIndicator {
     pub off: bool,
+    pub show_titles_on_switch: bool,
     pub hide_when_single_tab: bool,
     pub place_within_column: bool,
     pub gap: f64,
@@ -478,6 +479,7 @@ impl Default for TabIndicator {
     fn default() -> Self {
         Self {
             off: false,
+            show_titles_on_switch: false,
             hide_when_single_tab: false,
             place_within_column: false,
             gap: 5.,
@@ -507,6 +509,7 @@ impl MergeWith<TabIndicatorPart> for TabIndicator {
 
         merge!(
             (self, part),
+            show_titles_on_switch,
             hide_when_single_tab,
             place_within_column,
             gap,
@@ -532,6 +535,8 @@ pub struct TabIndicatorPart {
     pub off: bool,
     #[knuffel(child)]
     pub on: bool,
+    #[knuffel(child)]
+    pub show_titles_on_switch: Option<Flag>,
     #[knuffel(child)]
     pub hide_when_single_tab: Option<Flag>,
     #[knuffel(child)]

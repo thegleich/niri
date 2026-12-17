@@ -1,7 +1,10 @@
+use std::cell::RefCell;
 use std::iter::zip;
 use std::mem;
+use std::time::Duration;
 
 use niri_config::{CornerRadius, Gradient, GradientRelativeTo, TabIndicatorPosition};
+use smithay::backend::renderer::element::Kind;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::tile::Tile;
@@ -9,15 +12,30 @@ use super::LayoutElement;
 use crate::animation::{Animation, Clock};
 use crate::niri_render_elements;
 use crate::render_helpers::border::BorderRenderElement;
+use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::texture::TextureRenderElement;
+use crate::render_helpers::RenderCtx;
+use crate::ui::title::TitleTexture;
 use crate::utils::{
     floor_logical_in_physical_max1, round_logical_in_physical, round_logical_in_physical_max1,
 };
+
+const TITLES_DURATION: Duration = Duration::from_millis(1200);
+const TITLE_LIST_MARGIN: f64 = 12.;
+const TITLE_ROW_MAX_WIDTH: f64 = 640.;
+const TITLE_ROW_MAX_HEIGHT: f64 = 36.;
+const TITLE_ROW_GAP: f64 = 2.;
+const TITLE_PADDING: f64 = 10.;
 
 #[derive(Debug)]
 pub struct TabIndicator {
     shader_locs: Vec<Point<f64, Logical>>,
     shaders: Vec<BorderRenderElement>,
+    titles_until: Option<Duration>,
+    title_rects: Vec<Rectangle<f64, Logical>>,
+    title_shaders: Vec<BorderRenderElement>,
+    titles: Vec<RefCell<TitleTexture>>,
     open_anim: Option<Animation>,
     config: niri_config::TabIndicator,
 }
@@ -33,6 +51,7 @@ pub struct TabInfo {
 niri_render_elements! {
     TabIndicatorRenderElement => {
         Gradient = BorderRenderElement,
+        Title = PrimaryGpuTextureRenderElement,
     }
 }
 
@@ -41,22 +60,45 @@ impl TabIndicator {
         Self {
             shader_locs: Vec::new(),
             shaders: Vec::new(),
+            titles_until: None,
+            title_rects: Vec::new(),
+            title_shaders: Vec::new(),
+            titles: Vec::new(),
             open_anim: None,
             config,
         }
     }
 
     pub fn update_config(&mut self, config: niri_config::TabIndicator) {
+        if config.off || !config.show_titles_on_switch {
+            self.titles_until = None;
+        }
         self.config = config;
     }
 
     pub fn update_shaders(&mut self) {
-        for elem in &mut self.shaders {
+        for elem in self.shaders.iter_mut().chain(&mut self.title_shaders) {
             elem.damage_all();
         }
     }
 
-    pub fn advance_animations(&mut self) {
+    pub fn show_titles(&mut self, clock: &Clock) {
+        if self.config.show_titles_on_switch && !self.config.off {
+            self.titles_until = Some(clock.now_unadjusted() + TITLES_DURATION);
+        }
+    }
+
+    pub fn titles_visible(&self) -> bool {
+        self.titles_until.is_some()
+    }
+
+    pub fn advance_animations(&mut self, clock: &Clock) {
+        if self
+            .titles_until
+            .is_some_and(|end| clock.now_unadjusted() >= end)
+        {
+            self.titles_until = None;
+        }
         if let Some(anim) = &mut self.open_anim {
             if anim.is_done() {
                 self.open_anim = None;
@@ -158,6 +200,7 @@ impl TabIndicator {
     pub fn update_render_elements(
         &mut self,
         enabled: bool,
+        titles_enabled: bool,
         // Geometry of the tabs area.
         area: Rectangle<f64, Logical>,
         // View rect relative to the tabs area.
@@ -168,104 +211,69 @@ impl TabIndicator {
         is_active: bool,
         scale: f64,
     ) {
-        if !enabled || self.config.off {
-            self.shader_locs.clear();
-            self.shaders.clear();
-            return;
-        }
-
         let count = tab_count;
-        if self.config.hide_when_single_tab && count == 1 {
+        if !titles_enabled || count < 2 {
+            self.titles_until = None;
+        }
+        let tabs: Vec<_> = tabs.collect();
+        let radius = self.config.corner_radius as f32;
+
+        if !enabled || self.config.off || (self.config.hide_when_single_tab && count == 1) {
             self.shader_locs.clear();
             self.shaders.clear();
-            return;
+        } else {
+            self.shaders.resize_with(count, Default::default);
+            self.shader_locs.resize_with(count, Default::default);
+
+            let position = self.config.position;
+            let shared_rounded_corners = self.config.gaps_between_tabs == 0.;
+            let rects: Vec<_> = self.tab_rects(area, count, scale).collect();
+            for (idx, ((shader, loc), (tab, rect))) in zip(
+                zip(&mut self.shaders, &mut self.shader_locs),
+                zip(&tabs, rects),
+            )
+            .enumerate()
+            {
+                *loc = rect.loc;
+                let radius = if shared_rounded_corners && count > 1 {
+                    shared_tab_radius(position, radius, idx, count)
+                } else {
+                    // Separate tabs, or the only tab.
+                    CornerRadius::from(radius)
+                };
+                update_shader(shader, tab, rect, radius, area_view_rect, is_active, scale);
+            }
         }
 
-        self.shaders.resize_with(count, Default::default);
-        self.shader_locs.resize_with(count, Default::default);
+        // Lay the temporary list over the visible part of the column, without
+        // changing the space reserved for the normal tab indicator.
+        let overlay = self
+            .titles_visible()
+            .then(|| area.intersection(area_view_rect))
+            .flatten();
+        let Some(view) = overlay else {
+            self.title_rects.clear();
+            self.title_shaders.clear();
+            return;
+        };
 
-        let position = self.config.position;
-        let radius = self.config.corner_radius as f32;
-        let shared_rounded_corners = self.config.gaps_between_tabs == 0.;
-        let mut tabs_left = tab_count;
+        self.titles.resize_with(count, Default::default);
+        self.title_shaders.resize_with(count, Default::default);
+        self.title_rects.clear();
 
-        let rects = self.tab_rects(area, count, scale);
-        for ((shader, loc), (tab, rect)) in zip(
-            zip(&mut self.shaders, &mut self.shader_locs),
-            zip(tabs, rects),
-        ) {
-            *loc = rect.loc;
-
-            let mut gradient_area = match tab.gradient.relative_to {
-                GradientRelativeTo::Window => tab.geometry,
-                GradientRelativeTo::WorkspaceView => area_view_rect,
-            };
-            gradient_area.loc -= *loc;
-
-            let mut color_from = tab.gradient.from;
-            let mut color_to = tab.gradient.to;
-            if !is_active {
-                color_from *= 0.5;
-                color_to *= 0.5;
-            }
-
-            let radius = if shared_rounded_corners && tab_count > 1 {
-                if tabs_left == tab_count {
-                    // First tab.
-                    match position {
-                        TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
-                            top_left: radius,
-                            top_right: radius,
-                            bottom_right: 0.,
-                            bottom_left: 0.,
-                        },
-                        TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
-                            top_left: radius,
-                            top_right: 0.,
-                            bottom_right: 0.,
-                            bottom_left: radius,
-                        },
-                    }
-                } else if tabs_left == 1 {
-                    // Last tab.
-                    match position {
-                        TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
-                            top_left: 0.,
-                            top_right: 0.,
-                            bottom_right: radius,
-                            bottom_left: radius,
-                        },
-                        TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
-                            top_left: 0.,
-                            top_right: radius,
-                            bottom_right: radius,
-                            bottom_left: 0.,
-                        },
-                    }
-                } else {
-                    // Tab in the middle.
-                    CornerRadius::default()
-                }
-            } else {
-                // Separate tabs, or the only tab.
-                CornerRadius::from(radius)
-            };
-            let radius = radius.fit_to(rect.size.w as f32, rect.size.h as f32);
-            tabs_left -= 1;
-
-            shader.update(
-                rect.size,
-                gradient_area,
-                tab.gradient.in_,
-                color_from,
-                color_to,
-                ((tab.gradient.angle as f32) - 90.).to_radians(),
-                Rectangle::from_size(rect.size),
-                0.,
-                radius,
-                scale as f32,
-                1.,
+        let round = |logical: f64| round_logical_in_physical(scale, logical);
+        let width = (view.size.w - 2. * TITLE_LIST_MARGIN).clamp(1., TITLE_ROW_MAX_WIDTH);
+        let step = (view.size.h / count as f64).min(TITLE_ROW_MAX_HEIGHT);
+        let x = view.loc.x + (view.size.w - width) / 2.;
+        let top = view.loc.y + (view.size.h - step * count as f64) / 2.;
+        for (idx, (shader, tab)) in zip(&mut self.title_shaders, &tabs).enumerate() {
+            let rect = Rectangle::new(
+                Point::from((round(x), round(top + step * idx as f64))),
+                Size::from((round(width), round((step - TITLE_ROW_GAP).max(1.)))),
             );
+            let radius = CornerRadius::from(radius);
+            update_shader(shader, tab, rect, radius, area_view_rect, is_active, scale);
+            self.title_rects.push(rect);
         }
     }
 
@@ -290,15 +298,57 @@ impl TabIndicator {
             .find_map(|(idx, rect)| rect.contains(point).then_some(idx))
     }
 
-    pub fn render(
+    pub fn render<W: LayoutElement>(
         &self,
-        renderer: &mut impl NiriRenderer,
+        ctx: RenderCtx<impl NiriRenderer>,
         pos: Point<f64, Logical>,
+        tiles: &[Tile<W>],
         push: &mut dyn FnMut(TabIndicatorRenderElement),
     ) {
-        let has_border_shader = BorderRenderElement::has_shader(renderer);
+        let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
         if !has_border_shader {
             return;
+        }
+
+        for ((cache, rect), tile) in zip(zip(&self.titles, &self.title_rects), tiles) {
+            let window = tile.window();
+            if ctx.target.should_block_out(window.rules().block_out_from)
+                || rect.size.w <= 2. * TITLE_PADDING
+            {
+                continue;
+            }
+            let Some(title) = window.tab_title() else {
+                continue;
+            };
+            let scale = tile.scale();
+            let width = ((rect.size.w - 2. * TITLE_PADDING) * scale).floor() as i32;
+            let Some(texture) =
+                cache
+                    .borrow_mut()
+                    .get(ctx.renderer.as_gles_renderer(), &title, scale, Some(width))
+            else {
+                continue;
+            };
+            let height = texture.logical_size().h;
+            if height > rect.size.h {
+                continue;
+            }
+            let loc = pos + rect.loc + Point::from((TITLE_PADDING, (rect.size.h - height) / 2.));
+            let loc = loc.to_physical_precise_round(scale).to_logical(scale);
+            let elem = TextureRenderElement::from_texture_buffer(
+                texture,
+                loc,
+                1.,
+                None,
+                None,
+                Kind::Unspecified,
+            );
+            push(PrimaryGpuTextureRenderElement(elem).into());
+        }
+
+        for (shader, rect) in zip(&self.title_shaders, &self.title_rects) {
+            let elem = shader.clone().with_location(pos + rect.loc);
+            push(TabIndicatorRenderElement::from(elem));
         }
 
         for (shader, loc) in zip(&self.shaders, &self.shader_locs) {
@@ -408,5 +458,147 @@ impl TabInfo {
         let geometry = Rectangle::new(position, tile.animated_tile_size());
 
         TabInfo { gradient, geometry }
+    }
+}
+
+fn shared_tab_radius(
+    position: TabIndicatorPosition,
+    radius: f32,
+    idx: usize,
+    count: usize,
+) -> CornerRadius {
+    if idx == 0 {
+        // First tab.
+        match position {
+            TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
+                top_left: radius,
+                top_right: radius,
+                bottom_right: 0.,
+                bottom_left: 0.,
+            },
+            TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
+                top_left: radius,
+                top_right: 0.,
+                bottom_right: 0.,
+                bottom_left: radius,
+            },
+        }
+    } else if idx == count - 1 {
+        // Last tab.
+        match position {
+            TabIndicatorPosition::Left | TabIndicatorPosition::Right => CornerRadius {
+                top_left: 0.,
+                top_right: 0.,
+                bottom_right: radius,
+                bottom_left: radius,
+            },
+            TabIndicatorPosition::Top | TabIndicatorPosition::Bottom => CornerRadius {
+                top_left: 0.,
+                top_right: radius,
+                bottom_right: radius,
+                bottom_left: 0.,
+            },
+        }
+    } else {
+        // Tab in the middle.
+        CornerRadius::default()
+    }
+}
+
+fn update_shader(
+    shader: &mut BorderRenderElement,
+    tab: &TabInfo,
+    rect: Rectangle<f64, Logical>,
+    radius: CornerRadius,
+    area_view_rect: Rectangle<f64, Logical>,
+    is_active: bool,
+    scale: f64,
+) {
+    let mut gradient_area = match tab.gradient.relative_to {
+        GradientRelativeTo::Window => tab.geometry,
+        GradientRelativeTo::WorkspaceView => area_view_rect,
+    };
+    gradient_area.loc -= rect.loc;
+
+    let mut color_from = tab.gradient.from;
+    let mut color_to = tab.gradient.to;
+    if !is_active {
+        color_from *= 0.5;
+        color_to *= 0.5;
+    }
+
+    let radius = radius.fit_to(rect.size.w as f32, rect.size.h as f32);
+
+    shader.update(
+        rect.size,
+        gradient_area,
+        tab.gradient.in_,
+        color_from,
+        color_to,
+        ((tab.gradient.angle as f32) - 90.).to_radians(),
+        Rectangle::from_size(rect.size),
+        0.,
+        radius,
+        scale as f32,
+        1.,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_titles_restart_timeout_without_resizing() {
+        let mut clock = Clock::with_time(Duration::ZERO);
+        let mut config = niri_config::TabIndicator {
+            place_within_column: true,
+            ..Default::default()
+        };
+        let mut indicator = TabIndicator::new(config);
+        indicator.show_titles(&clock);
+        assert!(!indicator.titles_visible());
+
+        config.show_titles_on_switch = true;
+        indicator.update_config(config);
+        let reserved = indicator.extra_size(3, 1.25);
+        indicator.show_titles(&clock);
+        assert!(indicator.titles_visible());
+        assert_eq!(indicator.extra_size(3, 1.25), reserved);
+
+        clock.set_unadjusted(Duration::from_millis(800));
+        indicator.show_titles(&clock);
+        clock.set_unadjusted(Duration::from_millis(1500));
+        indicator.advance_animations(&clock);
+        assert!(indicator.titles_visible());
+        clock.set_unadjusted(Duration::from_secs(3));
+        indicator.advance_animations(&clock);
+        assert!(!indicator.titles_visible());
+        assert_eq!(indicator.extra_size(3, 1.25), reserved);
+    }
+
+    #[test]
+    fn tab_titles_keep_indicator_in_place() {
+        let clock = Clock::with_time(Duration::ZERO);
+        let config = niri_config::TabIndicator {
+            show_titles_on_switch: true,
+            ..Default::default()
+        };
+        let mut indicator = TabIndicator::new(config);
+        let area = Rectangle::from_size(Size::from((800., 600.)));
+        let tabs = || {
+            (0..3).map(|_| TabInfo {
+                gradient: Gradient::from(niri_config::Color::default()),
+                geometry: area,
+            })
+        };
+
+        indicator.update_render_elements(true, true, area, area, 3, tabs(), true, 1.);
+        let locs = indicator.shader_locs.clone();
+
+        indicator.show_titles(&clock);
+        indicator.update_render_elements(true, true, area, area, 3, tabs(), true, 1.);
+        assert_eq!(indicator.shader_locs, locs);
+        assert_eq!(indicator.title_rects.len(), 3);
     }
 }

@@ -3002,7 +3002,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 let pos = view_off + col_off + col_render_off;
                 let pos = pos.to_physical_precise_round(scale).to_logical(scale);
                 col.tab_indicator
-                    .render(ctx.renderer, pos, &mut |elem| push(elem.into()));
+                    .render(ctx.r(), pos, &col.tiles, &mut |elem| push(elem.into()));
             }
 
             for (tile, tile_off, visible) in col.tiles_in_render_order() {
@@ -4153,11 +4153,12 @@ impl<W: LayoutElement> Column<W> {
             tile.advance_animations();
         }
 
-        self.tab_indicator.advance_animations();
+        self.tab_indicator.advance_animations(&self.clock);
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
         self.move_animation.is_some()
+            || self.tab_indicator.titles_visible()
             || self.tab_indicator.are_animations_ongoing()
             || self.tiles.iter().any(Tile::are_animations_ongoing)
     }
@@ -4193,10 +4194,15 @@ impl<W: LayoutElement> Column<W> {
         // you don't want that to happen in fullscreen. Also, laying things out correctly when the
         // tab indicator is within the column and the column goes fullscreen, would require too
         // many changes to the code for too little benefit (it's mostly invisible anyway).
-        let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
+        let tabbed = self.display_mode == ColumnDisplay::Tabbed;
+        let sizing = self.sizing_mode();
+        let enabled = tabbed && sizing.is_normal();
+        // The title list overlays the column, so it needs no reserved space when maximized.
+        let titles_enabled = tabbed && is_active && !sizing.is_fullscreen();
 
         self.tab_indicator.update_render_elements(
             enabled,
+            titles_enabled,
             self.tab_indicator_area(),
             view_rect,
             self.tiles.len(),
@@ -4797,25 +4803,34 @@ impl<W: LayoutElement> Column<W> {
         tiles_width
     }
 
+    // Titles show only for explicit focus actions, not when a window opens or gets activated.
+    fn focus_idx(&mut self, idx: usize) -> bool {
+        let changed = self.activate_idx(idx);
+        if changed && self.display_mode == ColumnDisplay::Tabbed {
+            self.tab_indicator.show_titles(&self.clock);
+        }
+        changed
+    }
+
     fn focus_index(&mut self, index: u8) {
         let idx = min(usize::from(index.saturating_sub(1)), self.tiles.len() - 1);
-        self.activate_idx(idx);
+        self.focus_idx(idx);
     }
 
     fn focus_up(&mut self) -> bool {
-        self.activate_idx(self.active_tile_idx.saturating_sub(1))
+        self.focus_idx(self.active_tile_idx.saturating_sub(1))
     }
 
     fn focus_down(&mut self) -> bool {
-        self.activate_idx(min(self.active_tile_idx + 1, self.tiles.len() - 1))
+        self.focus_idx(min(self.active_tile_idx + 1, self.tiles.len() - 1))
     }
 
     fn focus_top(&mut self) {
-        self.activate_idx(0);
+        self.focus_idx(0);
     }
 
     fn focus_bottom(&mut self) {
-        self.activate_idx(self.tiles.len() - 1);
+        self.focus_idx(self.tiles.len() - 1);
     }
 
     fn move_up(&mut self) -> bool {
