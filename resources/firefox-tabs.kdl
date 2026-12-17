@@ -5,6 +5,11 @@ layout {
     always-center-single-column
     tab-indicator {
         position "left"
+        show-titles-on-switch
+        gaps-between-tabs 2
+        corner-radius 5
+        active-color "#235c91"
+        inactive-color "#252a33"
         place-within-column
     }
 }
