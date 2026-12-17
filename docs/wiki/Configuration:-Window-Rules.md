@@ -48,7 +48,7 @@ window-rule {
     open-fullscreen true
     open-floating true
     open-focused false
-    open-consume-into-column true
+    open-consume-into-column "active"
 
     // Properties that apply continuously.
     draw-border-with-background false
@@ -539,7 +539,7 @@ Automatically consume this window into an existing column containing another win
 
 Possible values:
 
-- `"active"` — prefer the most recently active matching column, falling back to the first.
+- `"active"` — prefer a matching column immediately to the left, falling back to the first.
 - `"first"` — always consume into the first (leftmost) matching column.
 
 ```kdl
