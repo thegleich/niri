@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+: "${WAYLAND_DISPLAY:?Run this from your Wayland desktop}"
+profile=$(mktemp -d "${XDG_RUNTIME_DIR:?}/niri-firefox.XXXXXXXX")
+printf '%s\n' 'user_pref("browser.link.open_newwindow", 2);' > "$profile/user.js"
+exec ./result/bin/niri -c "$PWD/resources/firefox-tabs.kdl" -- firefox --no-remote --profile "$profile" --new-window about:blank --new-window about:blank

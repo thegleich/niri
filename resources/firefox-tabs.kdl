@@ -1,0 +1,27 @@
+// Use Alt as Mod inside the nested compositor.
+hotkey-overlay { skip-at-startup; }
+layout {
+    gaps 2
+    always-center-single-column
+    tab-indicator {
+        position "left"
+        place-within-column
+    }
+}
+window-rule {
+    match app-id="(?i)^firefox$"
+    default-column-display "tabbed"
+    open-consume-into-column "active"
+}
+binds {
+    Mod+H { focus-column-left; }
+    Mod+L { focus-column-right; }
+    Mod+J { focus-window-or-workspace-down; }
+    Mod+K { focus-window-or-workspace-up; }
+    Mod+Ctrl+BracketLeft { consume-or-expel-window-left; }
+    Mod+Ctrl+BracketRight { consume-or-expel-window-right; }
+    Mod+Ctrl+T { toggle-column-tabbed-display; }
+    Mod+Return { spawn "alacritty"; }
+    Mod+W { close-window; }
+    Mod+Shift+Escape { quit skip-confirmation=true; }
+}
